@@ -1,0 +1,2 @@
+scale,pairs,mean_reliability,fold_reliability,nonfold_reliability,fold_risk_auc
+2,276,0.26594743013813876,0.18306848612372523,0.2674846318212972,0.7398361599871677

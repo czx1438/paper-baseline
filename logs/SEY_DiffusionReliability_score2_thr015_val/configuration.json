@@ -1,0 +1,42 @@
+{
+  "baseline_ckpt": "./logs/SEY_Raw_BlockSplit_Baseline/best_ncc.pth",
+  "ldm_config": "./configs/latent-diffusion/sey-ldm-vq16-64ch.yaml",
+  "ldm_ckpt": "./logs/2026-07-04T14-32-23_sey-ldm-vq16-64ch/checkpoints/last.ckpt",
+  "equivariant_adapter_ckpt": null,
+  "descriptor_mode": "raw",
+  "data_root": "./ruis_SEY_all_coronal",
+  "manifest": "sey_multiphase_manifest.json",
+  "split": "val",
+  "save_dir": "./logs/SEY_DiffusionReliability_score2_thr015_val",
+  "scales": [
+    2
+  ],
+  "radii": [
+    2
+  ],
+  "scale_weights": [
+    1.0
+  ],
+  "temperature": 0.1,
+  "channel_cap": 64,
+  "consensus_scale_px": 4.0,
+  "low_quantile": 0.2,
+  "t_enc": 1,
+  "mask_mode": "threshold",
+  "fg_thr": 0.15,
+  "seed": 42,
+  "num_workers": 0,
+  "max_slices": 0,
+  "vis_slices": [
+    0,
+    1,
+    2,
+    23,
+    45
+  ],
+  "vis_phases": [
+    1,
+    2,
+    3
+  ]
+}
