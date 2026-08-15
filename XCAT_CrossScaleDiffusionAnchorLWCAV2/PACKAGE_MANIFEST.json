@@ -1,0 +1,26 @@
+{
+  "version": "XCATCrossScaleDiffusionAnchorLWCAV2.0",
+  "purpose": "Test whether the audited Scale2-to-Scale1 diffusion anchor improves large-motion registration transfer",
+  "training_origin": "shared random step-0; no V1 registration continuation",
+  "semantic_contract": "Fixed raw LDM plus pair-Swin supplies Q; correspondence-sampled Moving raw LDM supplies K/V; pair-LDM has no finest skip bypass",
+  "observational_audits": ["attention_entropy", "semantic_logit_std", "geometry_logit_std", "fixed_query_norm", "context_query_norm"],
+  "primary_method": "selected_query_with_scale2_to_scale1_to_scale0_anchor",
+  "correspondence_chain": "Scale2(r3)->Scale1(r1)->Scale0(r1)",
+  "query_options": ["v2_fixed_query_r1", "v2_swin_context_r1"],
+  "controls": ["original_lgca", "v2_swin_context_r0", "v2_swin_context_r1_shuffle"],
+  "frozen_components": ["PET-LDM", "geometry descriptor"],
+  "unchanged_registration_components": ["LWSA/Swin structure", "lwca2", "lwca3", "lwca4", "decoder", "SVF integration", "registration losses"],
+  "files": [
+    "TransModels/XCATCorrespondenceConditionedLWCAV1.py",
+    "xcat_cc_lwca_common_v1.py",
+    "build_xcat_cc_lwca_initialization_v1.py",
+    "smoke_test_xcat_cc_lwca_v1.py",
+    "smoke_test_xcat_cc_lwca_clustered_inference_v1.py",
+    "preflight_xcat_cc_lwca_v1.py",
+    "train_xcat_cc_lwca_v1.py",
+    "summarize_xcat_cc_lwca_v1.py",
+    "compare_v2_to_selected_v1.py",
+    "run_xcat_cross_scale_anchor_lwca_v2.sh",
+    "XCAT_Cross_Scale_Diffusion_Anchor_LWCA_V2_Technical_Document_CN.md"
+  ]
+}

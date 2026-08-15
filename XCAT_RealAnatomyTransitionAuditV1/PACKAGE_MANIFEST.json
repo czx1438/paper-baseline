@@ -1,0 +1,16 @@
+{
+  "version": "XCATRealDescriptorRegistrationAnatomyTransitionAuditV1.1",
+  "files": [
+    "audit_xcat_real_descriptor_registration_transition_v1.py",
+    "smoke_test_xcat_real_anatomy_transition_v1.py",
+    "run_xcat_real_anatomy_transition_v1.sh",
+    "summarize_xcat_real_anatomy_transition_stages_v1.py",
+    "README_CN.md",
+    "PACKAGE_MANIFEST.json",
+    "train_xcat_anchor_dose_shuffle_v1.py",
+    "TransModels/XCATAnchorAblationLWCAV1.py"
+  ],
+  "registration_training": false,
+  "patient4_read": false,
+  "pointwise_dvf_gt_required": false
+}

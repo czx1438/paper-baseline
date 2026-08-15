@@ -1,0 +1,15 @@
+{
+  "version": "XCATEntropyCycleReliabilityHeadV1.0",
+  "purpose": "Frozen descriptor Entropy+Cycle reliability diagnostic",
+  "files": [
+    "train_audit_xcat_entropy_cycle_reliability_v1.py",
+    "smoke_test_xcat_entropy_cycle_reliability_v1.py",
+    "run_xcat_entropy_cycle_reliability_v1.sh",
+    "audit_xcat_frozen_descriptor_evidence_v1.py",
+    "README_CN.md",
+    "PACKAGE_MANIFEST.json"
+  ],
+  "registration_training": false,
+  "locked_patient4_read": false,
+  "locked_test_opened_only_after_head_freeze": true
+}

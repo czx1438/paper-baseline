@@ -1,0 +1,13 @@
+{
+  "version": "XCATV2EntropyAwareAnchorFromScratchV1.0",
+  "purpose": "Matched from-scratch test of entropy-aware versus uniform correspondence-to-DVF coupling",
+  "training_origin": "exact shared V2 random step0",
+  "only_change": "Anchor EPE uses detached exp(-entropy) weights from the frozen final Scale0 3x3 descriptor posterior",
+  "validation_steps": [1250, 2500, 3750, 5000],
+  "core_files": [
+    "train_xcat_cc_lwca_v1.py",
+    "smoke_test_xcat_v2_entropy_anchor_v1.py",
+    "run_xcat_v2_entropy_anchor_from_scratch_v1.sh",
+    "XCAT_V2_Entropy_Aware_Anchor_2_0_Technical_Document_CN.md"
+  ]
+}

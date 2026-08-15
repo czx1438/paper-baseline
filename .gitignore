@@ -9,3 +9,13 @@ vis_result/
 visualizations/
 xcat_data/
 datasets/
+/root/autodl-tmp/LDM-Morph-main/LDM-Morph-main/ldm/data/coronal_slice_npzlogs/
+xcat_data/
+ldm/data/
+*.pth
+*.ckpt
+*.npy
+*.npz
+__pycache__/
+*.pyc
+console.log

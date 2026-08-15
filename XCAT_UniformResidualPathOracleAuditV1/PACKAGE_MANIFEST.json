@@ -1,0 +1,16 @@
+{
+  "version": "XCATUniformResidualPathOracleAuditV1.0",
+  "files": [
+    "audit_xcat_uniform_residual_path_oracle_v1.py",
+    "smoke_test_xcat_uniform_residual_path_oracle_v1.py",
+    "run_xcat_uniform_residual_path_oracle_v1.sh",
+    "README_CN.md",
+    "PACKAGE_MANIFEST.json",
+    "audit_xcat_real_descriptor_registration_transition_v1.py",
+    "train_xcat_anchor_dose_shuffle_v1.py",
+    "TransModels/XCATAnchorAblationLWCAV1.py"
+  ],
+  "registration_training": false,
+  "models_used": ["V2@5000"],
+  "patient4_read": false
+}

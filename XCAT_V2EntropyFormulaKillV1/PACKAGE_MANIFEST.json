@@ -1,0 +1,29 @@
+{
+  "version": "XCATV2EntropyFormulaKillV1.0",
+  "purpose": "Fair from-scratch Hard Release and absolute entropy weighting Anchor formula kill test",
+  "entrypoints": [
+    "run_xcat_v2_entropy_formula_kill_v1.sh",
+    "run_xcat_v2_entropy_formula_kill_dual_gpu_v1.sh",
+    "run_xcat_five_method_good_bad_retention_v1.sh"
+  ],
+  "core_files": [
+    "train_xcat_cc_lwca_v1.py",
+    "smoke_test_xcat_v2_entropy_formula_kill_v1.py",
+    "verify_xcat_original_anchor_formula_fairness_v1.py",
+    "XCAT_V2_Entropy_Formula_Kill_V1_Technical_Document_CN.md"
+  ],
+  "shared_step0_sha256": "6390afb8b837f998e728c6e1f3dbbe6838f8b259e01e235ff33a594f4271edeb",
+  "modes": {
+    "hard_release": "H above frozen global Q80 receives exactly zero Anchor gradient",
+    "absolute_weighting": "mean(exp(-H)*EPE) divided by frozen global calibration mean reliability"
+  },
+  "locked_protocol": {
+    "model_seed": 20260808,
+    "data_seed": 20260809,
+    "steps": 5000,
+    "validation_interval": 1250,
+    "checkpoint_interval": 500,
+    "graph_mode": "bidirectional_reference",
+    "patient_4_locked": true
+  }
+}
