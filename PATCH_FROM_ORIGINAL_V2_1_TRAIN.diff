@@ -1,0 +1,385 @@
+--- /mnt/data/work_v21_ngf/candidate/train_xcat_candidate_aware_residual_router_v2_1.py	2026-08-16 07:16:38.000000000 +0000
++++ /mnt/data/work_v21_ngf/XCAT_CandidateAwareResidualRouterV2_1_MSNGFObjectiveV1_Code/train_xcat_candidate_aware_residual_router_v2_1_ms_ngf_objective_v1.py	2026-08-16 12:50:05.243303961 +0000
+@@ -1,11 +1,18 @@
+ #!/usr/bin/env python3
+-"""Train XCAT Candidate-Aware Residual Router V2.1.
++"""Train XCAT Candidate-Aware Residual Router V2.1 + MS-NGF objective.
+ 
+ Scientific intervention
+ -----------------------
+-Keep the entire V1 preservation/correction model and training objective intact.
+-Only augment the low-frequency spatial router with a zero-initialized residual
+-score that explicitly evaluates each expert proposal in the current router state.
++Keep the entire Candidate-Aware Residual Router V2.1 architecture, data protocol,
++initialization, optimizer, Strong-dose Base anchor, inverse term, and historical
++registration objective intact. Add exactly one mask-free training variable:
++
++    L_total_new = L_total_V2.1 + geo_w * L_MS_NGF(final warped, fixed, body mask).
++
++MS-NGF is the exact sign-invariant {1,2,4}-scale proxy that won the frozen
++proxy-gradient alignment diagnostic. Heart/Liver masks remain validation-only.
++
++The candidate-aware architecture is unchanged:
+ 
+ The historical V1 state-only router remains the baseline logit z_state. The new
+ branch observes the centered expert proposal Y_k-mean(Y) and a bilinear
+@@ -13,8 +20,9 @@
+ 
+     z_final_k = z_state_k + delta_z_k.
+ 
+-The residual score head is zero initialized, so step0 is functionally identical
+-to V1 and the first common-parameter gradient is unchanged. No anatomy mask is
++The residual score head is zero initialized, so step0 network function is
++identical to V1/V2.1. Because the training objective intentionally changes,
++step1 parameter gradients are not required to equal V1/V2.1. No anatomy mask is
+ used in training; masks remain validation-only judges.
+ """
+ from __future__ import annotations
+@@ -43,7 +51,7 @@
+     parameter_count as v2_parameter_count,
+ )
+ from TransModels.XCATCandidateAwareResidualRouterV2_1 import (
+-    EXPERIMENT_VERSION,
++    EXPERIMENT_VERSION as MODEL_EXPERIMENT_VERSION,
+     CandidateAwarePreserveCorrectDiffeomorphicV2_1,
+     candidate_parameter_count,
+     correction_parameter_count,
+@@ -85,9 +93,14 @@
+     ncc_loss,
+     seed_everything,
+ )
++from xcat_proxy_gradient_alignment_common_v1 import multiscale_ngf_loss
+ 
+ 
+ METHOD = "v2_swin_context_r1"
++OBJECTIVE_EXPERIMENT_VERSION = "XCATCandidateAwareResidualRouterV2_1_MSNGFObjectiveV1.0"
++EXPECTED_V21_MODEL_SOURCE_SHA256 = "efdb7efd81ceb1b2cb2bfe9d97a11b77aa668bc4841ba69ecff674ab1a027d69"
++EXPECTED_V21_TRAIN_SOURCE_SHA256 = "7c21076feaae8a1939c8cf74f4727cd2d25d4e09b77f01a94f931475ca8f3532"
++EXPECTED_PROXY_COMMON_SOURCE_SHA256 = "9315b1bb161d508d0579fef91a6a61994fd3d697c622b131d619a69cb9a2f946"
+ V1_REFERENCE_SHA256 = "23a788793a7d035da680a68f43a77ac2024ec55289f0d0c93dd7d7e9c46db9e6"
+ EXPECTED_V1_MODEL_SOURCE_SHA256 = "64de29b9ccab86341b636a6e62b5044beca92d3ce781312460cf14debfb0486e"
+ EXPECTED_V1_TRAIN_SOURCE_SHA256 = "faa9bd6443be2e38ecf0a1e7e5e5df6d1f24822058e12e5b2e95bbd796e62f35"
+@@ -116,6 +129,7 @@
+     p.add_argument("--v1_reference_checkpoint", required=True)
+     p.add_argument("--v1_validation_dir", required=True)
+     p.add_argument("--nested_interaction_audit_summary", required=True)
++    p.add_argument("--proxy_alignment_summary", required=True)
+     p.add_argument("--save_root", required=True)
+     p.add_argument("--run_mode", choices=("pilot", "formal"), default="pilot")
+ 
+@@ -143,6 +157,13 @@
+     p.add_argument("--grad_clip", type=float, default=5.)
+     p.add_argument("--loss_type", choices=("ncc", "mse"), default="ncc")
+ 
++    # Single new scientific variable: exact MS-NGF proxy selected by the
++    # frozen proxy-gradient alignment diagnostic.  geo_w is explicit/required
++    # so a formal run cannot silently use an unintended coefficient.
++    p.add_argument("--geo_w", type=float, required=True)
++    p.add_argument("--ngf_scales", type=int, nargs="+", default=[1, 2, 4])
++    p.add_argument("--ngf_eta", type=float, default=.01)
++
+     # Preservation branch = exactly Strong's descriptor-anchor dose.
+     p.add_argument("--anchor_target_fraction", type=float, default=.10)
+     p.add_argument("--anchor_warmup_steps", type=int, default=500)
+@@ -166,11 +187,15 @@
+     import TransModels.XCATCandidateAwareResidualRouterV2_1 as newmod
+     import train_xcat_phase_graph_registration_v1 as phase_train
+     import xcat_registration_runtime_v1 as runtime
++    import xcat_proxy_gradient_alignment_common_v1 as proxy_common
++    import train_xcat_candidate_aware_residual_router_v2_1 as v21_train_source
+     modules.update({
+         "TransModels.XCATAnchorAblationLWCAV1": v2mod,
+         "TransModels.XCATCandidateAwareResidualRouterV2_1": newmod,
++        "train_xcat_candidate_aware_residual_router_v2_1": v21_train_source,
+         "train_xcat_phase_graph_registration_v1": phase_train,
+         "xcat_registration_runtime_v1": runtime,
++        "xcat_proxy_gradient_alignment_common_v1": proxy_common,
+     })
+     return {name: str(Path(inspect.getfile(mod)).resolve()) for name, mod in modules.items()}
+ 
+@@ -276,6 +301,26 @@
+     return result
+ 
+ 
++def verify_objective_source_contract():
++    expected = {
++        "TransModels/XCATCandidateAwareResidualRouterV2_1.py": EXPECTED_V21_MODEL_SOURCE_SHA256,
++        "train_xcat_candidate_aware_residual_router_v2_1.py": EXPECTED_V21_TRAIN_SOURCE_SHA256,
++        "xcat_proxy_gradient_alignment_common_v1.py": EXPECTED_PROXY_COMMON_SOURCE_SHA256,
++    }
++    result = {}
++    for path, wanted in expected.items():
++        if not Path(path).is_file():
++            raise RuntimeError(f"missing source required for MS-NGF objective fairness: {path}")
++        actual = sha256(path)
++        if actual != wanted:
++            raise RuntimeError(
++                f"MS-NGF objective source contract mismatch for {path}: "
++                f"actual={actual}, expected={wanted}"
++            )
++        result[path] = actual
++    return result
++
++
+ def verify_v1_reference(opt):
+     actual_sha = sha256(opt.v1_reference_checkpoint)
+     if actual_sha != V1_REFERENCE_SHA256:
+@@ -669,9 +714,67 @@
+     }
+ 
+ 
++def verify_proxy_alignment_diagnostic(opt):
++    path = Path(opt.proxy_alignment_summary)
++    payload = json.loads(path.read_text(encoding="utf-8"))
++    if payload.get("version") != "XCATV2_1ProxyGradientAlignmentAuditV1.0":
++        raise RuntimeError("proxy-gradient alignment diagnostic version mismatch")
++    if payload.get("patient4_read") is not False:
++        raise RuntimeError("proxy-gradient alignment diagnostic violated patient4 lock")
++    protocol = payload.get("protocol") or {}
++    if protocol.get("registration_training_performed") is not False:
++        raise RuntimeError("proxy-gradient diagnostic must be frozen/no-training")
++    if protocol.get("registration_weights_updated") is not False:
++        raise RuntimeError("proxy-gradient diagnostic unexpectedly updated registration weights")
++    lm = protocol.get("large_motion_definition") or {}
++    if abs(float(lm.get("locked_threshold_px", -1.0)) - 21.540577046975454) > 1e-12:
++        raise RuntimeError("proxy-gradient large-motion threshold mismatch")
++    if int(lm.get("expected_pairs", -1)) != 43:
++        raise RuntimeError("proxy-gradient large-motion pair-count contract mismatch")
++    definition = (protocol.get("proxy_definitions") or {}).get("ms_ngf") or {}
++    if tuple(int(scale) for scale in definition.get("scales", [])) != (1, 2, 4):
++        raise RuntimeError("proxy-gradient MS-NGF scales mismatch")
++    if abs(float(definition.get("eta", -1.0)) - 0.01) > 1e-12:
++        raise RuntimeError("proxy-gradient MS-NGF eta mismatch")
++    summary = payload.get("summary") or {}
++    evidence = {}
++    for checkpoint_step in (1000, 2500, 4000, 5000):
++        step_table = summary.get(str(checkpoint_step)) or {}
++        for subset in ("overall", "large_motion"):
++            stats = (((step_table.get(subset) or {}).get("ms_ngf") or {})
++                     .get("global_cosine_minus_ncc") or {})
++            low = float(stats.get("ci_low", float("nan")))
++            mean = float(stats.get("mean", float("nan")))
++            high = float(stats.get("ci_high", float("nan")))
++            if not (np.isfinite(low) and np.isfinite(mean) and np.isfinite(high)):
++                raise RuntimeError(
++                    f"missing proxy-gradient evidence for step={checkpoint_step}, subset={subset}"
++                )
++            if low <= 0.0:
++                raise RuntimeError(
++                    f"MS-NGF no longer beats NCC with positive 95% CI at "
++                    f"step={checkpoint_step}, subset={subset}: mean={mean}, ci=[{low},{high}]"
++                )
++            evidence[f"{checkpoint_step}/{subset}"] = {
++                "mean": mean, "ci_low": low, "ci_high": high
++            }
++    return {
++        "path": str(path.resolve()),
++        "sha256": sha256(path),
++        "version": payload["version"],
++        "patient4_read": False,
++        "ms_ngf_definition": definition,
++        "ms_ngf_minus_ncc_evidence": evidence,
++    }
++
++
+ def checkpoint_payload(opt, model, optimizer, step, validation, best, stale, references):
+     return {
+-        "version": EXPERIMENT_VERSION,
++        "version": OBJECTIVE_EXPERIMENT_VERSION,
++        "model_version": MODEL_EXPERIMENT_VERSION,
++        "objective_intervention": "exact_multiscale_ngf_scales_1_2_4_eta_0.01",
++        "parent_v21_training_source_sha256": EXPECTED_V21_TRAIN_SOURCE_SHA256,
++        "proxy_common_source_sha256": EXPECTED_PROXY_COMMON_SOURCE_SHA256,
+         "method": opt.method,
+         "graph_mode": opt.graph_mode,
+         "step": step,
+@@ -687,6 +790,7 @@
+         "strong_reference_sha256": references["strong"]["sha256"],
+         "v1_reference_sha256": references["v1"]["sha256"],
+         "nested_interaction_audit_sha256": references["diagnostic"]["sha256"],
++        "proxy_alignment_diagnostic_sha256": references["proxy_alignment"]["sha256"],
+         "split": {key: list(value) for key, value in SPLITS.items()},
+         "options": vars(opt),
+     }
+@@ -706,6 +810,14 @@
+         raise RuntimeError("V2.1 must preserve V1 correction/router widths 64/32")
+     if opt.candidate_rank != 8:
+         raise RuntimeError("V2.1 candidate_rank is pre-registered at 8 from the nested audit")
++    if opt.loss_type != "ncc":
++        raise RuntimeError("MS-NGF objective experiment is locked to the V2.1 NCC base objective")
++    if not np.isfinite(opt.geo_w) or opt.geo_w <= 0.0:
++        raise RuntimeError("geo_w must be finite and > 0")
++    if tuple(int(s) for s in opt.ngf_scales) != (1, 2, 4):
++        raise RuntimeError("MS-NGF scales are locked to diagnostic contract (1,2,4)")
++    if abs(float(opt.ngf_eta) - 0.01) > 1e-12:
++        raise RuntimeError("MS-NGF eta is locked to diagnostic contract 0.01")
+     assert_split(TRAIN_PATIENTS, "train")
+     assert_split(VAL_PATIENTS, "val")
+     if tuple(LOCKED_TEST_PATIENTS) != (4,):
+@@ -714,10 +826,12 @@
+     paths = module_paths()
+     print("[Runtime module paths]", json.dumps(paths, indent=2))
+     v1_source_contract = verify_v1_source_contract()
++    objective_source_contract = verify_objective_source_contract()
+     strong_reference = verify_strong_reference(opt)
+     anchor1_reference = verify_anchor1_reference(opt)
+     v1_reference = verify_v1_reference(opt)
+     diagnostic_reference = verify_nested_interaction_audit(opt)
++    proxy_alignment_reference = verify_proxy_alignment_diagnostic(opt)
+ 
+     seed_everything(opt.seed)
+     rng = random.Random(opt.data_seed)
+@@ -852,25 +966,36 @@
+     optimizer = torch.optim.Adam(model.parameters(), lr=opt.lr)
+ 
+     protocol = {
+-        "version": EXPERIMENT_VERSION,
++        "version": OBJECTIVE_EXPERIMENT_VERSION,
+         "scientific_hypothesis": (
+-            "The trained V1 expert basis contains large topology-safe privileged headroom, and "
+-            "held-slice diagnostics show that correct context x expert-proposal association adds "
+-            "routing-utility observability beyond state-only context. Preserve the complete V1 "
+-            "registration objective and add only a zero-initialized candidate-aware residual "
+-            "router to test whether this observable information can be exploited end-to-end."
++            "Frozen V2.1 proxy-gradient alignment diagnostics showed that exact multi-scale NGF "
++            "at scales {1,2,4}, eta=0.01 gives a consistently more Heart-anatomy-aligned learned-"
++            "router gradient than the existing NCC objective, overall and in large-motion pairs. "
++            "Keep the complete V2.1 architecture/protocol unchanged and add only this mask-free "
++            "MS-NGF term to test whether the alignment advantage converts to endpoint Heart Dice."
+         ),
+         "method": opt.method,
+         "graph_mode": opt.graph_mode,
+         "graph": graph_audit()[opt.graph_mode],
+         "split": {k: list(v) for k, v in SPLITS.items()},
+         "patient4_locked": True,
++        "training_objective_intervention": {
++            "single_new_term": "MS-NGF(final warped source, fixed target, fixed-derived body mask)",
++            "weight": float(opt.geo_w),
++            "scales": [int(s) for s in opt.ngf_scales],
++            "eta": float(opt.ngf_eta),
++            "sign_invariant": True,
++            "scale_reduction": "equal-weight mean",
++            "anatomy_masks_used": False,
++            "proxy_implementation_sha256": EXPECTED_PROXY_COMMON_SOURCE_SHA256,
++            "formula": "L_total_new = L_total_V2.1 + geo_w * mean_pair(L_MS_NGF)",
++        },
+         "unchanged_components": [
+             "frozen PET-LDM", "frozen continued_control descriptor",
+             "V2 cross-scale correspondence", "V2 finest CC-LWCA1",
+             "LWSA/Swin", "lwca2/3/4", "decoder up0/up1/up2/up3",
+             "V1 Strong-dose base descriptor anchor",
+-            "V1 image/latent/smooth/inverse final-registration objective",
++            "V2.1 NCC/latent/smooth/inverse/base-anchor objective retained verbatim",
+             "V1 correction stem and four 3x3 experts",
+             "V1 state-only router_context/router_body/router_logits",
+             "V1 correction_flow_head and bounded residual SVF",
+@@ -902,13 +1027,12 @@
+         "zero_init_identity": True,
+         "candidate_residual_is_strict_nested_extension_of_v1": True,
+         "step0_final_router_equals_v1_state_router": True,
+-        "step1_common_parameter_gradient_equals_v1": True,
++        "step0_network_function_equals_original_v21": True,
++        "step1_gradient_difference_is_intentional_objective_effect": True,
+         "gradient_bootstrap_note": (
+-            "At step1 the V1 correction-flow final conv is still zero, so registration loss first "
+-            "updates that flow head; router/expert/candidate decisions have no functional effect yet. "
+-            "After the correction head becomes nonzero, the zero-initialized candidate shared-score "
+-            "head can learn. Candidate state/proposal projections receive gradients only after the "
+-            "shared score itself leaves zero."
++            "Architecture and step0 network function are identical to original V2.1. The added "
++            "MS-NGF loss intentionally changes optimization gradients from step1 onward; this is "
++            "the sole scientific intervention. Candidate-router zero-init semantics remain unchanged."
+         ),
+         "router_balance_regularizer": 0.0,
+         "anatomy_masks_used_in_training": False,
+@@ -924,7 +1048,9 @@
+         "strong_reference": strong_reference,
+         "v1_rerun_reference": v1_reference,
+         "nested_interaction_diagnostic_reference": diagnostic_reference,
++        "proxy_gradient_alignment_reference": proxy_alignment_reference,
+         "historical_v1_source_contract": v1_source_contract,
++        "objective_source_contract": objective_source_contract,
+         "runtime_module_paths": paths,
+         "trainable_parameters_total": parameter_count(model),
+         "trainable_parameters_correction_total": correction_parameter_count(model),
+@@ -953,6 +1079,7 @@
+         "anchor1": anchor1_reference,
+         "v1": v1_reference,
+         "diagnostic": diagnostic_reference,
++        "proxy_alignment": proxy_alignment_reference,
+     }
+ 
+     for step in range(start_step, opt.max_steps + 1):
+@@ -966,6 +1093,7 @@
+         source_masks, target_masks = [], []
+         cost_audits, encoder_audits = [], []
+         base_anchor_audits, final_anchor_audits = [], []
++        ms_ngf_losses = []
+ 
+         for pair_index, (source_phase, target_phase) in enumerate(pairs):
+             source, target = images[:, source_phase], images[:, target_phase]
+@@ -989,6 +1117,16 @@
+                 opt, output, target, foreground, ldm, target_latent, latent_mse
+             )
+             losses.append(final_loss)
++            ms_ngf = multiscale_ngf_loss(
++                target, output["warped"], foreground,
++                scales=tuple(opt.ngf_scales), eta=opt.ngf_eta,
++            )
++            if not torch.isfinite(ms_ngf):
++                raise FloatingPointError(
++                    f"nonfinite MS-NGF at step={step}, patient={patient}, slice={slice_id}, "
++                    f"pair=({source_phase},{target_phase})"
++                )
++            ms_ngf_losses.append(ms_ngf)
+             metrics.append(values)
+             outputs.append(output)
+             source_masks.append(body_mask(source, opt.fg_thr))
+@@ -1035,6 +1173,12 @@
+             float(step) / float(opt.anchor_warmup_steps), 1.0
+         )
+         total = total + anchor_weight * base_anchor_mean
++        v21_total_before_geo = total
++        ms_ngf_mean = torch.stack(ms_ngf_losses).mean()
++        ms_ngf_weighted = float(opt.geo_w) * ms_ngf_mean
++        total = v21_total_before_geo + ms_ngf_weighted
++        if not torch.isfinite(total):
++            raise FloatingPointError(f"nonfinite total objective at step {step}")
+ 
+         total.backward()
+         op = model.adaptive_correction
+@@ -1061,8 +1205,16 @@
+                 "step": step,
+                 "method": opt.method,
+                 "loss": float(total.detach()),
++                "v21_total_before_ms_ngf": float(v21_total_before_geo.detach()),
++                "ms_ngf_loss": float(ms_ngf_mean.detach()),
++                "ms_ngf_weight": float(opt.geo_w),
++                "ms_ngf_weighted": float(ms_ngf_weighted.detach()),
++                "ms_ngf_fraction_of_abs_v21_total": float(
++                    ms_ngf_weighted.detach().abs()
++                    / v21_total_before_geo.detach().abs().clamp_min(1e-12)
++                ),
+                 "final_registration_loss_before_base_anchor": float(
+-                    (total - anchor_weight * base_anchor_mean).detach()
++                    (v21_total_before_geo - anchor_weight * base_anchor_mean).detach()
+                 ),
+                 "base_anchor_weight": anchor_weight,
+                 "base_anchor_weight_max": base_anchor_weight_max,
+@@ -1191,12 +1343,15 @@
+             break
+ 
+     (save / "training_complete.json").write_text(json.dumps({
+-        "version": EXPERIMENT_VERSION,
++        "version": OBJECTIVE_EXPERIMENT_VERSION,
+         "method": opt.method,
+         "stopped_step": step,
+         "stop_reason": stop_reason,
+         "best_heart_dice": best,
+         "primary_checkpoint": "best_val_heart.pth",
++        "geo_w": float(opt.geo_w),
++        "ngf_scales": [int(s) for s in opt.ngf_scales],
++        "ngf_eta": float(opt.ngf_eta),
+     }, indent=2), encoding="utf-8")
+     print("[Done]", save)
+ 

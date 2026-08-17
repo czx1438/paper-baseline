@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Train XCAT Spatial-Adaptive Preservation/Correction V1.
+
+Scientific intervention
+-----------------------
+The existing V2 correspondence acquisition path is kept unchanged. The original
+V2 reg_head becomes an anchor-biased base branch. A new low-frequency soft
+mixture-of-3x3-kernels correction branch acts on the 32-channel decoder feature
+and adds a bounded residual SVF before the original ScalingAndSquaring integrator.
+
+Crucially, the descriptor EPE anchor is applied to BASE displacement only. The
+final displacement is supervised by the unchanged registration objective. This
+separates "preserve descriptor geometry" from "perform anatomy-driven correction"
+without using any anatomy mask during training.
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.utils.data as Data
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+# Reuse already audited data/descriptor/loss helpers from the Strong experiment.
+# The runner prints the actual imported path so a stale duplicate cannot stay hidden.
+import train_xcat_anchor_dose_shuffle_v1 as anchor_train
+
+from TransModels.LDMMorph import LDMMorph
+from TransModels.XCATAnchorAblationLWCAV1 import (
+    CorrespondenceConditionedLDMMorph,
+    parameter_count as v2_parameter_count,
+)
+from TransModels.XCATSpatialAdaptivePreserveCorrectV1 import (
+    EXPERIMENT_VERSION,
+    SpatialAdaptivePreserveCorrectDiffeomorphicV1,
+    new_parameter_count,
+    parameter_count,
+)
+from sey_allpairs_symmetric_common_v1 import field_rms_px, inverse_consistency
+from train_xcat_phase_graph_registration_v1 import (
+    append_csv,
+    base_loss,
+    masked_similarity,
+    next_batch,
+    oob_ratio,
+    sampled_directed_pairs,
+    summarize,
+    summarize_by_phase,
+)
+from utils.utils import MSE, SpatialTransform
+from xcat_anatomy_metrics_v1 import anatomy_metrics, warp_binary_mask
+from xcat_cc_lwca_common_v1 import stable_seed
+from xcat_geometry_descriptor_common_v1 import (
+    LOCKED_TEST_PATIENTS,
+    TRAIN_PATIENTS,
+    VAL_PATIENTS,
+    assert_split,
+    sha256,
+)
+from xcat_phase_graph_common_v1 import (
+    SPLITS,
+    XCATGraphSequenceDataset,
+    collate_sequences,
+    graph_audit,
+    load_mask,
+)
+from xcat_registration_runtime_v1 import (
+    body_mask,
+    jacobian_values,
+    load_ldm,
+    masked_mse,
+    ncc_loss,
+    seed_everything,
+)
+
+
+METHOD = "v2_swin_context_r1"
+
+
+def options():
+    p = argparse.ArgumentParser()
+    p.add_argument("--method", default=METHOD, choices=(METHOD,))
+    p.add_argument("--graph_mode", default="bidirectional_reference",
+                   choices=("reference_only", "bidirectional_reference", "sparse_phase_graph"))
+    p.add_argument("--data_root", default="./xcat_data")
+    p.add_argument("--mask_root", default="./ldm/data/coronal_slice_npz")
+    p.add_argument("--ldm_config", required=True)
+    p.add_argument("--ldm_ckpt", required=True)
+    p.add_argument("--parent_descriptor_ckpt", required=True)
+    p.add_argument("--descriptor_kill_ckpt", required=True)
+    p.add_argument("--descriptor_audit_summary", required=True)
+    p.add_argument("--descriptor_method", default="continued_control",
+                   choices=("current_adapter", "continued_control", "equivariant_count"))
+    p.add_argument("--initial_checkpoint", required=True)
+    p.add_argument("--anchor1_checkpoint", required=True)
+    p.add_argument("--anchor1_calibration", required=True)
+    p.add_argument("--strong_checkpoint", required=True)
+    p.add_argument("--strong_validation_dir", required=True)
+    p.add_argument("--save_root", required=True)
+    p.add_argument("--run_mode", choices=("pilot", "formal"), default="pilot")
+
+    # Exact historical fair-training protocol.
+    p.add_argument("--max_steps", type=int, default=5000)
+    p.add_argument("--checkpoint_interval", type=int, default=500)
+    p.add_argument("--validation_interval", type=int, default=1250)
+    p.add_argument("--early_stop_patience", type=int, default=0)
+    p.add_argument("--early_stop_min_delta", type=float, default=1e-4)
+    p.add_argument("--log_interval", type=int, default=25)
+    p.add_argument("--bs", type=int, default=1)
+    p.add_argument("--num_workers", type=int, default=0)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--seed", type=int, default=20260808)
+    p.add_argument("--data_seed", type=int, default=20260809)
+    p.add_argument("--t_enc", type=int, default=1)
+    p.add_argument("--candidate_chunk", type=int, default=16)
+    p.add_argument("--fg_thr", type=float, default=.05)
+    p.add_argument("--beta", type=float, default=.8)
+    p.add_argument("--smth_labda", type=float, default=.4)
+    p.add_argument("--inverse_w", type=float, default=.002)
+    p.add_argument("--closure_epsilon_px", type=float, default=.05)
+    p.add_argument("--integration_steps", type=int, default=6)
+    p.add_argument("--velocity_limit", type=float, default=.25)
+    p.add_argument("--grad_clip", type=float, default=5.)
+    p.add_argument("--loss_type", choices=("ncc", "mse"), default="ncc")
+
+    # Preservation branch = exactly Strong's descriptor-anchor dose.
+    p.add_argument("--anchor_target_fraction", type=float, default=.10)
+    p.add_argument("--anchor_warmup_steps", type=int, default=500)
+    p.add_argument("--anchor_calibration_batches", type=int, default=32)
+    p.add_argument("--base_anchor_multiplier", type=float, default=2.0)
+
+    # New architecture. Kept deliberately small/pre-registered in V1.
+    p.add_argument("--correction_channels", type=int, default=64)
+    p.add_argument("--expert_count", type=int, default=4)
+    p.add_argument("--router_hidden", type=int, default=32)
+    p.add_argument("--router_cell_size_px", type=int, default=32)
+    return p.parse_args()
+
+
+def module_paths():
+    modules = {
+        "train_xcat_anchor_dose_shuffle_v1": anchor_train,
+    }
+    import TransModels.XCATAnchorAblationLWCAV1 as v2mod
+    import TransModels.XCATSpatialAdaptivePreserveCorrectV1 as newmod
+    import train_xcat_phase_graph_registration_v1 as phase_train
+    import xcat_registration_runtime_v1 as runtime
+    modules.update({
+        "TransModels.XCATAnchorAblationLWCAV1": v2mod,
+        "TransModels.XCATSpatialAdaptivePreserveCorrectV1": newmod,
+        "train_xcat_phase_graph_registration_v1": phase_train,
+        "xcat_registration_runtime_v1": runtime,
+    })
+    return {name: str(Path(inspect.getfile(mod)).resolve()) for name, mod in modules.items()}
+
+
+
+def verify_anchor1_reference(opt):
+    payload = torch.load(opt.anchor1_checkpoint, map_location="cpu")
+    if payload.get("method") != METHOD or int(payload.get("step", -1)) != 5000:
+        raise RuntimeError("Anchor1 reference must be v2_swin_context_r1 @ step5000")
+    if payload.get("initial_checkpoint_sha256") != sha256(opt.initial_checkpoint):
+        raise RuntimeError("Anchor1/shared-step0 checkpoint mismatch")
+    for field, path in (
+        ("ldm_sha256", opt.ldm_ckpt),
+        ("parent_descriptor_sha256", opt.parent_descriptor_ckpt),
+        ("descriptor_kill_sha256", opt.descriptor_kill_ckpt),
+    ):
+        if payload.get(field) != sha256(path):
+            raise RuntimeError(f"Anchor1 reference {field} mismatch")
+    ref_opt = payload.get("options", {})
+    # A 1250-step pilot is allowed, so max_steps/validation_interval are not
+    # required to equal the completed 5000-step reference. Every optimization
+    # field that changes the trajectory up to step 1250 remains locked.
+    locked = (
+        "graph_mode", "bs", "lr", "seed", "data_seed", "t_enc",
+        "candidate_chunk", "fg_thr", "beta", "smth_labda", "inverse_w",
+        "closure_epsilon_px", "integration_steps", "velocity_limit",
+        "grad_clip", "loss_type", "anchor_target_fraction",
+        "anchor_warmup_steps", "anchor_calibration_batches", "descriptor_method",
+    )
+    for field in locked:
+        current = getattr(opt, field)
+        reference = ref_opt.get(field)
+        if current != reference:
+            raise RuntimeError(
+                f"Anchor1 protocol mismatch {field}: current={current}, reference={reference}"
+            )
+    return {
+        "path": str(Path(opt.anchor1_checkpoint).resolve()),
+        "sha256": sha256(opt.anchor1_checkpoint),
+        "step": int(payload["step"]),
+        "validation": payload.get("validation"),
+        "locked_fields": {k: ref_opt.get(k) for k in locked},
+    }
+
+def verify_strong_reference(opt):
+    payload = torch.load(opt.strong_checkpoint, map_location="cpu")
+    if payload.get("method") != METHOD or int(payload.get("step", -1)) != 5000:
+        raise RuntimeError("Strong reference must be v2_swin_context_r1 @ step5000")
+    if payload.get("initial_checkpoint_sha256") != sha256(opt.initial_checkpoint):
+        raise RuntimeError("Strong/shared-step0 checkpoint mismatch")
+    for field, path in (
+        ("ldm_sha256", opt.ldm_ckpt),
+        ("parent_descriptor_sha256", opt.parent_descriptor_ckpt),
+        ("descriptor_kill_sha256", opt.descriptor_kill_ckpt),
+    ):
+        if payload.get(field) != sha256(path):
+            raise RuntimeError(f"Strong reference {field} mismatch")
+    ref_opt = payload.get("options", {})
+    if ref_opt.get("anchor_ablation_mode") != "strong":
+        raise RuntimeError("reference checkpoint is not Anchor-Strong")
+    if abs(float(ref_opt.get("anchor_weight_multiplier", -1)) - 2.0) > 1e-12:
+        raise RuntimeError("Strong reference does not use 2x Anchor1 weight")
+    locked = (
+        "graph_mode", "bs", "lr", "seed", "data_seed", "t_enc",
+        "candidate_chunk", "fg_thr", "beta", "smth_labda", "inverse_w",
+        "closure_epsilon_px", "integration_steps", "velocity_limit",
+        "grad_clip", "loss_type", "anchor_target_fraction",
+        "anchor_warmup_steps", "anchor_calibration_batches", "descriptor_method",
+    )
+    for field in locked:
+        current = getattr(opt, field)
+        reference = ref_opt.get(field)
+        if current != reference:
+            raise RuntimeError(
+                f"Strong protocol mismatch {field}: current={current}, reference={reference}"
+            )
+    return {
+        "path": str(Path(opt.strong_checkpoint).resolve()),
+        "sha256": sha256(opt.strong_checkpoint),
+        "step": int(payload["step"]),
+        "validation": payload.get("validation"),
+        "locked_fields": {k: ref_opt.get(k) for k in locked},
+    }
+
+
+def load_shared_initialization(model, initial_payload):
+    """Load every historical V2 tensor exactly; allow only new head parameters missing."""
+    result = model.load_state_dict(initial_payload["model_state_dict"], strict=False)
+    unexpected = list(result.unexpected_keys)
+    missing = list(result.missing_keys)
+    if unexpected:
+        raise RuntimeError(f"unexpected shared-step0 keys: {unexpected[:10]}")
+    illegal_missing = [
+        key for key in missing
+        if not key.startswith("adaptive_correction.")
+    ]
+    if illegal_missing:
+        raise RuntimeError(f"non-new parameters missing from shared step0: {illegal_missing[:10]}")
+    current = model.state_dict()
+    max_abs = 0.0
+    for key, ref in initial_payload["model_state_dict"].items():
+        if key not in current:
+            raise RuntimeError(f"shared step0 key disappeared: {key}")
+        err = float((current[key].detach().cpu() - ref.detach().cpu()).abs().max())
+        max_abs = max(max_abs, err)
+    if max_abs != 0.0:
+        raise RuntimeError(f"shared step0 tensors are not bit-exact: max_abs={max_abs}")
+    return {"missing_new_keys": missing, "existing_tensor_max_abs_error": max_abs}
+
+
+def make_model(opt, stack):
+    base = LDMMorph(256, 384, 640, 896, use_ldm=True, use_motion_film=False)
+    backbone = CorrespondenceConditionedLDMMorph(base, METHOD, pair_score_channels=256)
+    model = SpatialAdaptivePreserveCorrectDiffeomorphicV1(
+        backbone,
+        integration_steps=opt.integration_steps,
+        velocity_limit=opt.velocity_limit,
+        correction_channels=opt.correction_channels,
+        expert_count=opt.expert_count,
+        router_hidden=opt.router_hidden,
+        router_cell_size_px=opt.router_cell_size_px,
+    )
+    return model
+
+
+def _mean_audit(outputs, key):
+    values = [out["routing_audit"][key] for out in outputs]
+    return torch.stack(values).mean()
+
+
+def _usage_mean(outputs):
+    return torch.stack([out["routing_audit"]["router_usage"] for out in outputs]).mean(0)
+
+
+def validate(opt, model, stack, transform, loader, step):
+    """Historical validation + base-vs-final mechanism readout in the same forward."""
+    model.eval()
+    rows = []
+    with torch.no_grad():
+        for images, patients, slices in loader:
+            images = images.cuda().float()
+            for item in range(images.shape[0]):
+                patient, slice_id = int(patients[item]), int(slices[item])
+                fixed = images[item:item + 1, 0]
+                shape = fixed.shape[-2:]
+                fixed_masks = {
+                    organ: load_mask(opt.mask_root, patient, 0, slice_id, organ, shape)
+                    for organ in ("heart", "liver")
+                }
+                for phase in range(1, 10):
+                    moving = images[item:item + 1, phase]
+                    seed = stable_seed("validation_noise", opt.seed, patient, slice_id, phase, 0)
+                    shuffle_seed = stable_seed(
+                        "validation_shuffle", opt.seed, patient, slice_id, phase, 0
+                    )
+                    output, cost_audit, encoder_audit, correspondence = anchor_train.forward_pair(
+                        opt, model, stack, transform, moving, fixed, seed, shuffle_seed,
+                        return_correspondence=True,
+                    )
+                    reverse, _, _ = anchor_train.forward_pair(
+                        opt, model, stack, transform, fixed, moving,
+                        stable_seed("validation_noise", opt.seed, patient, slice_id, 0, phase),
+                        stable_seed("validation_shuffle", opt.seed, patient, slice_id, 0, phase),
+                    )
+                    displacement = output["displacement"]
+                    base_displacement = output["base_displacement"]
+                    warped = output["warped"]
+                    _, base_warped = transform(
+                        moving, base_displacement.permute(0, 2, 3, 1)
+                    )
+                    source_mask = body_mask(moving, opt.fg_thr)
+                    target_mask = body_mask(fixed, opt.fg_thr)
+                    _, sc, tc, sv, tv = inverse_consistency(
+                        displacement, reverse["displacement"], source_mask, target_mask,
+                        opt.closure_epsilon_px, overlap_aware=True, return_validity=True,
+                    )
+                    inverse_rms = .5 * (
+                        field_rms_px(sc, mask=sv) + field_rms_px(tc, mask=tv)
+                    )
+                    foreground = body_mask(fixed, opt.fg_thr)
+                    base_anchor = anchor_train.anchor_loss_native(
+                        base_displacement, correspondence, foreground
+                    )
+                    final_anchor = anchor_train.anchor_loss_native(
+                        displacement, correspondence, foreground
+                    )
+                    negative, folds, minimum = jacobian_values(displacement)[0]
+                    base_negative, base_folds, base_minimum = jacobian_values(base_displacement)[0]
+                    routing = output["routing_audit"]
+                    row = {
+                        "patient": patient, "slice_id": slice_id, "phase": phase,
+                        "foreground_ncc": float(1 - ncc_loss(fixed, warped, mask=foreground).item()),
+                        "foreground_mse": float(masked_mse(warped, fixed, foreground).item()),
+                        "foreground_ncc_before": float(1 - ncc_loss(fixed, moving, mask=foreground).item()),
+                        "foreground_mse_before": float(masked_mse(moving, fixed, foreground).item()),
+                        "base_foreground_ncc": float(1 - ncc_loss(fixed, base_warped, mask=foreground).item()),
+                        "base_foreground_mse": float(masked_mse(base_warped, fixed, foreground).item()),
+                        "inverse_rms_px": inverse_rms,
+                        "neg_ratio": negative, "folds": folds, "min_jac": minimum,
+                        "oob_ratio": oob_ratio(displacement),
+                        "base_neg_ratio": base_negative, "base_folds": base_folds,
+                        "base_min_jac": base_minimum, "base_oob_ratio": oob_ratio(base_displacement),
+                        "base_anchor_epe_px": float(base_anchor["loss"]),
+                        "final_anchor_epe_px": float(final_anchor["loss"]),
+                        "base_final_gap_rms_px": field_rms_px(
+                            output["correction_velocity"]
+                        ),
+                        "router_entropy": float(routing["router_entropy"]),
+                        "router_max_probability": float(routing["router_max_probability"]),
+                        "router_spatial_std": float(routing["router_spatial_std"]),
+                        "router_tv": float(routing["router_tv"]),
+                        "correction_velocity_rms_norm": float(routing["correction_velocity_rms"]),
+                        "correction_to_base_rms_ratio": float(routing["correction_to_base_rms_ratio"]),
+                        "velocity_near_limit_fraction": float(routing["velocity_near_limit_fraction"]),
+                        "cc_message_norm": float(encoder_audit["message_norm"]),
+                        "cc_global_skip_norm": float(encoder_audit["global_skip_norm"]),
+                        "cc_latent_skip_norm": float(encoder_audit["latent_skip_norm"]),
+                        "old_lwca_called": float(encoder_audit["old_lwca_called"]),
+                    }
+                    for k, value in enumerate(routing["router_usage"]):
+                        row[f"expert_usage_{k}"] = float(value)
+                    if cost_audit:
+                        row["anchor_entropy"] = float(cost_audit["anchor_entropy"])
+                        row["refine_entropy"] = float(cost_audit["refine_entropy"])
+                        row["fine_entropy"] = float(cost_audit["fine_entropy"])
+                    for organ in ("heart", "liver"):
+                        moving_mask = load_mask(
+                            opt.mask_root, patient, phase, slice_id, organ, shape
+                        )
+                        final_mask = warp_binary_mask(moving_mask, displacement, transform)
+                        base_mask = warp_binary_mask(moving_mask, base_displacement, transform)
+                        final_metrics = anatomy_metrics(final_mask, fixed_masks[organ])
+                        base_metrics = anatomy_metrics(base_mask, fixed_masks[organ])
+                        before = anatomy_metrics(moving_mask, fixed_masks[organ])
+                        row.update({f"{organ}_{k}": v for k, v in final_metrics.items()})
+                        row.update({f"base_{organ}_{k}": v for k, v in base_metrics.items()})
+                        row.update({f"{organ}_{k}_before": v for k, v in before.items()})
+                        ncc, mse = masked_similarity(fixed, warped, fixed_masks[organ])
+                        bncc, bmse = masked_similarity(fixed, base_warped, fixed_masks[organ])
+                        ncc0, mse0 = masked_similarity(fixed, moving, fixed_masks[organ])
+                        row.update({
+                            f"{organ}_ncc": ncc, f"{organ}_mse": mse,
+                            f"base_{organ}_ncc": bncc, f"base_{organ}_mse": bmse,
+                            f"{organ}_ncc_before": ncc0, f"{organ}_mse_before": mse0,
+                            f"{organ}_dice_gain": final_metrics["dice"] - before["dice"],
+                            f"base_{organ}_dice_gain": base_metrics["dice"] - before["dice"],
+                        })
+                    row["foreground_ncc_gain"] = row["foreground_ncc"] - row["foreground_ncc_before"]
+                    rows.append(row)
+
+    overall = summarize(rows)
+    # `summarize` historically knows the canonical final metrics; explicitly add
+    # new mechanism metrics so their meaning cannot depend on helper internals.
+    for key in (
+        "base_heart_dice", "base_heart_assd_px", "base_heart_hd95_px",
+        "base_liver_dice", "base_anchor_epe_px", "final_anchor_epe_px",
+        "base_final_gap_rms_px", "router_entropy", "router_max_probability",
+        "router_spatial_std", "router_tv", "correction_velocity_rms_norm",
+        "correction_to_base_rms_ratio", "velocity_near_limit_fraction",
+        "base_neg_ratio", "base_min_jac", "base_oob_ratio",
+    ):
+        values = [float(r[key]) for r in rows if np.isfinite(float(r[key]))]
+        overall[key] = float(np.mean(values)) if values else float("nan")
+    for k in range(opt.expert_count):
+        overall[f"expert_usage_{k}"] = float(np.mean([r[f"expert_usage_{k}"] for r in rows]))
+
+    motion_threshold = float(np.quantile(
+        [row["heart_centroid_px_before"] for row in rows], .75
+    ))
+    large_rows = [r for r in rows if r["heart_centroid_px_before"] >= motion_threshold]
+    large_summary = summarize(large_rows)
+    for key, value in large_summary.items():
+        overall[f"large_motion_{key}"] = value
+    for key in (
+        "base_heart_dice", "base_heart_assd_px", "base_heart_hd95_px",
+        "base_anchor_epe_px", "final_anchor_epe_px", "base_final_gap_rms_px",
+        "router_entropy", "router_max_probability", "router_spatial_std",
+        "router_tv", "correction_velocity_rms_norm", "correction_to_base_rms_ratio",
+        "base_neg_ratio", "base_min_jac",
+    ):
+        vals = [float(r[key]) for r in large_rows if np.isfinite(float(r[key]))]
+        overall[f"large_motion_{key}"] = float(np.mean(vals)) if vals else float("nan")
+    overall["large_motion_definition"] = "top quartile of unregistered heart centroid distance"
+    overall["large_motion_threshold_centroid_px"] = motion_threshold
+    overall.update({"step": step, "method": opt.method, "graph_mode": opt.graph_mode})
+    model.train()
+    return overall, rows
+
+
+
+def load_strong_validation_at_step(opt, step):
+    path = Path(opt.strong_validation_dir) / f"validation_step_{int(step):06d}.json"
+    if not path.is_file():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    summary = payload.get("summary", payload)
+    if int(summary.get("step", step)) != int(step):
+        raise RuntimeError(f"Strong synchronized validation step mismatch: {path}")
+    return {
+        "path": str(path.resolve()),
+        "sha256": sha256(path),
+        "heart_dice": float(summary["heart_dice"]),
+        "large_motion_heart_dice": float(summary["large_motion_heart_dice"]),
+    }
+
+def checkpoint_payload(opt, model, optimizer, step, validation, best, stale, references):
+    return {
+        "version": EXPERIMENT_VERSION,
+        "method": opt.method,
+        "graph_mode": opt.graph_mode,
+        "step": step,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "validation": validation,
+        "best_heart_dice": best,
+        "stale_validations": stale,
+        "ldm_sha256": sha256(opt.ldm_ckpt),
+        "parent_descriptor_sha256": sha256(opt.parent_descriptor_ckpt),
+        "descriptor_kill_sha256": sha256(opt.descriptor_kill_ckpt),
+        "initial_checkpoint_sha256": sha256(opt.initial_checkpoint),
+        "strong_reference_sha256": references["strong"]["sha256"],
+        "split": {key: list(value) for key, value in SPLITS.items()},
+        "options": vars(opt),
+    }
+
+
+def main():
+    opt = options()
+    if opt.descriptor_method != "continued_control":
+        raise RuntimeError("formal V1 is locked to continued_control descriptor")
+    if opt.bs != 1:
+        raise RuntimeError("formal protocol requires bs=1")
+    if abs(opt.base_anchor_multiplier - 2.0) > 1e-12:
+        raise RuntimeError("V1 base_anchor_multiplier is pre-registered at 2.0 (Strong dose)")
+    if opt.expert_count != 4 or opt.router_cell_size_px != 32:
+        raise RuntimeError("V1 primary architecture is fixed to K=4 and 32px router cells")
+    assert_split(TRAIN_PATIENTS, "train")
+    assert_split(VAL_PATIENTS, "val")
+    if tuple(LOCKED_TEST_PATIENTS) != (4,):
+        raise RuntimeError("patient4 lock contract changed")
+
+    paths = module_paths()
+    print("[Runtime module paths]", json.dumps(paths, indent=2))
+    strong_reference = verify_strong_reference(opt)
+    anchor1_reference = verify_anchor1_reference(opt)
+
+    seed_everything(opt.seed)
+    rng = random.Random(opt.data_seed)
+    save = Path(opt.save_root) / opt.method
+    if save.exists() and any(save.glob("step_*.pth")):
+        raise RuntimeError(f"refuse existing trained directory: {save}")
+    save.mkdir(parents=True, exist_ok=True)
+
+    train_loader = Data.DataLoader(
+        XCATGraphSequenceDataset(opt.data_root, "train", flip=True),
+        batch_size=opt.bs, shuffle=True, num_workers=opt.num_workers,
+        collate_fn=collate_sequences,
+        generator=torch.Generator().manual_seed(opt.data_seed),
+    )
+    val_loader = Data.DataLoader(
+        XCATGraphSequenceDataset(opt.data_root, "val", flip=False),
+        batch_size=1, shuffle=False, num_workers=opt.num_workers,
+        collate_fn=collate_sequences,
+    )
+    iterator = iter(train_loader)
+
+    ldm = load_ldm(opt.ldm_config, opt.ldm_ckpt)
+    anchor_train.freeze(ldm)
+    stack = anchor_train.FrozenDescriptorStack(
+        ldm, opt.parent_descriptor_ckpt, opt.descriptor_kill_ckpt,
+        opt.descriptor_audit_summary, opt.descriptor_method, torch.device("cuda")
+    )
+    model = make_model(opt, stack).cuda()
+    initial = torch.load(opt.initial_checkpoint, map_location="cpu")
+    expected_initial = {
+        "seed": opt.seed,
+        "fine_channels": stack.fine_channels,
+        "integration_steps": opt.integration_steps,
+        "velocity_limit": opt.velocity_limit,
+        "parent_descriptor_sha256": sha256(opt.parent_descriptor_ckpt),
+        "pair_score_channels": 256,
+        "finest_query_source": "explicit_fixed_raw_ldm_plus_pair_swin_context",
+        "context_query_zero_initialized": True,
+        "training_origin": "random_step0_no_registration_continuation",
+        "finest_kv_source": "explicit_moving_raw_ldm_at_correspondence_candidates",
+        "pair_ldm_finest_bypass": False,
+    }
+    for key, wanted in expected_initial.items():
+        if initial.get(key) != wanted:
+            raise RuntimeError(f"shared initial {key} mismatch: {initial.get(key)} != {wanted}")
+    init_audit = load_shared_initialization(model, initial)
+
+    transform = SpatialTransform().cuda().eval()
+    anchor_train.freeze(transform)
+    latent_mse = MSE().loss
+
+    # Exact Anchor1 calibration reproduction; correction is zero at step0, so
+    # final==base and this must reproduce the historical calibration exactly.
+    computed_anchor1_weight, computed_calibration = anchor_train.calibrate_anchor_weight(
+        opt, model, stack, transform, ldm, latent_mse, train_loader
+    )
+    stored_calibration = json.loads(Path(opt.anchor1_calibration).read_text(encoding="utf-8"))
+    stored_anchor1_weight = float(stored_calibration["anchor_weight_max"])
+    rel_error = abs(computed_anchor1_weight - stored_anchor1_weight) / max(
+        abs(stored_anchor1_weight), 1e-12
+    )
+    if rel_error > 1e-5:
+        raise RuntimeError(
+            f"Anchor1 calibration reproduction failed: computed={computed_anchor1_weight}, "
+            f"stored={stored_anchor1_weight}, rel={rel_error}"
+        )
+    base_anchor_weight_max = stored_anchor1_weight * opt.base_anchor_multiplier
+
+    # Full step0 validation. New correction head is zero initialized, therefore
+    # final and base anatomy must be exactly identical at this point.
+    preflight, preflight_rows = validate(opt, model, stack, transform, val_loader, step=0)
+    if len(preflight_rows) != 171:
+        raise RuntimeError("validation preflight must contain 171 patient2 pairs")
+    max_step0_base_final_dice = max(
+        abs(float(r["heart_dice"]) - float(r["base_heart_dice"]))
+        for r in preflight_rows
+    )
+    max_step0_base_final_disp = max(
+        abs(float(r["base_final_gap_rms_px"])) for r in preflight_rows
+    )
+    if max_step0_base_final_dice > 1e-8 or max_step0_base_final_disp > 1e-7:
+        raise RuntimeError(
+            "zero-init correction did not preserve exact step0 identity: "
+            f"dice={max_step0_base_final_dice}, gap={max_step0_base_final_disp}"
+        )
+    (save / "validation_preflight_step0.json").write_text(json.dumps({
+        "status": "pass",
+        "pairs": 171,
+        "final_equals_base": True,
+        "max_abs_heart_dice_difference": max_step0_base_final_dice,
+        "max_base_final_gap_rms_px": max_step0_base_final_disp,
+        "summary": preflight,
+        "per_pair": preflight_rows,
+    }, indent=2), encoding="utf-8")
+    print("[Validation preflight PASS]", {
+        "heart_dice": preflight["heart_dice"],
+        "base_heart_dice": preflight["base_heart_dice"],
+        "router_entropy": preflight["router_entropy"],
+        "base_final_gap_rms_px": preflight["base_final_gap_rms_px"],
+    })
+
+    # Reset historical tensors after calibration/preflight. New tensors have not
+    # been updated because no optimizer existed yet.
+    load_shared_initialization(model, initial)
+    seed_everything(opt.seed)
+    rng = random.Random(opt.data_seed)
+    train_loader = Data.DataLoader(
+        XCATGraphSequenceDataset(opt.data_root, "train", flip=True),
+        batch_size=opt.bs, shuffle=True, num_workers=opt.num_workers,
+        collate_fn=collate_sequences,
+        generator=torch.Generator().manual_seed(opt.data_seed),
+    )
+    iterator = iter(train_loader)
+    optimizer = torch.optim.Adam(model.parameters(), lr=opt.lr)
+
+    protocol = {
+        "version": EXPERIMENT_VERSION,
+        "scientific_hypothesis": (
+            "V2 correspondence acquisition is retained; a Strong-dose anchor-biased base "
+            "plus latent low-frequency region-adaptive correction can resolve the spatial "
+            "preservation-correction trade-off without anatomy masks."
+        ),
+        "method": opt.method,
+        "graph_mode": opt.graph_mode,
+        "graph": graph_audit()[opt.graph_mode],
+        "split": {k: list(v) for k, v in SPLITS.items()},
+        "patient4_locked": True,
+        "unchanged_components": [
+            "frozen PET-LDM", "frozen continued_control descriptor",
+            "V2 cross-scale correspondence", "V2 finest CC-LWCA1",
+            "LWSA/Swin", "lwca2/3/4", "decoder up0/up1/up2/up3",
+            "base image/latent/smooth/inverse final-registration objective",
+            "original ScalingAndSquaring integrator",
+        ],
+        "changed_motion_decision_stage": {
+            "base": "original V2 reg_head -> bounded base SVF",
+            "base_anchor": "descriptor Expected EPE on Exp(v_base), Strong 2x dose",
+            "correction_repr": f"32ch decoder feature -> {opt.correction_channels}ch representation",
+            "router": (
+                f"{opt.expert_count}-expert soft router on ~{opt.router_cell_size_px}px cells, "
+                "bilinear upsampled"
+            ),
+            "experts": f"{opt.expert_count} basis 3x3 Conv2d kernels",
+            "final": "v_final = v_base + bounded adaptive residual; no descriptor anchor on final",
+        },
+        "zero_init_identity": True,
+        "step1_existing_network_objective_equals_strong_before_optimizer_step": True,
+        "new_head_first_step_note": (
+            "zero final correction conv makes forward identity; its weights receive gradient at "
+            "step1, while deeper expert/router specialization begins after correction head leaves zero"
+        ),
+        "router_balance_regularizer": 0.0,
+        "anatomy_masks_used_in_training": False,
+        "anatomy_masks_validation_judge_only": True,
+        "base_anchor_weight_max": base_anchor_weight_max,
+        "stored_anchor1_weight": stored_anchor1_weight,
+        "base_anchor_multiplier": opt.base_anchor_multiplier,
+        "anchor_calibration_reproduction_relative_error": rel_error,
+        "anchor_calibration_audit": computed_calibration,
+        "shared_initialization_audit": init_audit,
+        "initial_checkpoint_sha256": sha256(opt.initial_checkpoint),
+        "anchor1_reference": anchor1_reference,
+        "strong_reference": strong_reference,
+        "runtime_module_paths": paths,
+        "trainable_parameters_total": parameter_count(model),
+        "trainable_parameters_new_correction": new_parameter_count(model),
+        "trainable_parameters_existing_v2": parameter_count(model) - new_parameter_count(model),
+        "cc_lwca_trainable_parameters": v2_parameter_count(model.backbone.finest_fusion)
+            - v2_parameter_count(model.backbone.finest_fusion.base_lwca),
+        "model_seed": opt.seed,
+        "data_seed": opt.data_seed,
+        "run_mode": opt.run_mode,
+        "validation_steps": [s for s in (1250, 2500, 3750, 5000) if s <= opt.max_steps],
+        "primary_endpoint": "patient2 Heart Dice; large-motion Heart Dice secondary mechanism endpoint",
+        "options": vars(opt),
+    }
+    (save / "protocol.json").write_text(json.dumps(protocol, indent=2), encoding="utf-8")
+
+    start_step, best, stale = 1, -float("inf"), 0
+    stop_reason = "maximum_steps"
+    references = {"strong": strong_reference, "anchor1": anchor1_reference}
+
+    for step in range(start_step, opt.max_steps + 1):
+        batch, iterator = next_batch(iterator, train_loader)
+        images = batch[0].cuda().float()
+        patient, slice_id = int(batch[1][0]), int(batch[2][0])
+        pairs = sampled_directed_pairs(opt.graph_mode, rng)
+        optimizer.zero_grad(set_to_none=True)
+
+        losses, metrics, outputs = [], [], []
+        source_masks, target_masks = [], []
+        cost_audits, encoder_audits = [], []
+        base_anchor_audits, final_anchor_audits = [], []
+
+        for pair_index, (source_phase, target_phase) in enumerate(pairs):
+            source, target = images[:, source_phase], images[:, target_phase]
+            foreground = body_mask(target, opt.fg_thr)
+            output, cost_audit, encoder_audit, correspondence = anchor_train.forward_pair(
+                opt, model, stack, transform, source, target,
+                stable_seed(
+                    "train_noise", opt.seed, step, patient, slice_id,
+                    source_phase, target_phase, pair_index,
+                ),
+                stable_seed(
+                    "train_shuffle", opt.seed, step, patient, slice_id,
+                    source_phase, target_phase, pair_index,
+                ),
+                return_correspondence=True,
+            )
+            target_latent = ldm.get_first_stage_encoding(
+                ldm.encode_first_stage(target)
+            ).detach()
+            final_loss, values = base_loss(
+                opt, output, target, foreground, ldm, target_latent, latent_mse
+            )
+            losses.append(final_loss)
+            metrics.append(values)
+            outputs.append(output)
+            source_masks.append(body_mask(source, opt.fg_thr))
+            target_masks.append(foreground)
+            cost_audits.append(cost_audit)
+            encoder_audits.append(encoder_audit)
+            base_anchor_audits.append(anchor_train.anchor_loss_native(
+                output["base_displacement"], correspondence, foreground,
+                target_mode="correct",
+            ))
+            final_anchor_audits.append(anchor_train.anchor_loss_native(
+                output["displacement"], correspondence, foreground,
+                target_mode="correct",
+            ))
+
+        inverse = losses[0].new_zeros(())
+        inverse_rms = 0.0
+        if opt.graph_mode != "reference_only":
+            terms, rms_values = [], []
+            for index in (0, 2):
+                term, sc, tc, sv, tv = inverse_consistency(
+                    outputs[index]["displacement"], outputs[index + 1]["displacement"],
+                    source_masks[index], target_masks[index], opt.closure_epsilon_px,
+                    overlap_aware=True, return_validity=True,
+                )
+                terms.append(term)
+                rms_values.append(.5 * (
+                    field_rms_px(sc, mask=sv) + field_rms_px(tc, mask=tv)
+                ))
+            inverse = torch.stack(terms).mean()
+            inverse_rms = float(np.mean(rms_values))
+
+        final_registration = torch.stack(losses).mean()
+        total = final_registration
+        if opt.graph_mode != "reference_only":
+            total = total + opt.inverse_w * inverse
+        base_anchor_mean = torch.stack([
+            a["loss"] for a in base_anchor_audits
+        ]).mean()
+        final_anchor_mean = torch.stack([
+            a["loss"] for a in final_anchor_audits
+        ]).mean()
+        anchor_weight = base_anchor_weight_max * min(
+            float(step) / float(opt.anchor_warmup_steps), 1.0
+        )
+        total = total + anchor_weight * base_anchor_mean
+
+        total.backward()
+        gradient = torch.nn.utils.clip_grad_norm_(model.parameters(), opt.grad_clip)
+        if not torch.isfinite(gradient):
+            raise FloatingPointError(f"nonfinite gradient at step {step}")
+        optimizer.step()
+
+        if step == 1 or step % opt.log_interval == 0:
+            usage = _usage_mean(outputs)
+            record = {
+                "step": step,
+                "method": opt.method,
+                "loss": float(total.detach()),
+                "final_registration_loss_before_base_anchor": float(
+                    (total - anchor_weight * base_anchor_mean).detach()
+                ),
+                "base_anchor_weight": anchor_weight,
+                "base_anchor_weight_max": base_anchor_weight_max,
+                "base_anchor_epe_px": float(base_anchor_mean.detach()),
+                "final_anchor_epe_px_audit_only": float(final_anchor_mean.detach()),
+                "base_anchor_weighted": float((anchor_weight * base_anchor_mean).detach()),
+                "image_loss": float(torch.stack([m["image"] for m in metrics]).mean()),
+                "latent_loss": float(torch.stack([m["latent"] for m in metrics]).mean()),
+                "velocity_smooth_final": float(torch.stack([m["smooth"] for m in metrics]).mean()),
+                "inverse_loss": float(inverse.detach()),
+                "inverse_rms_px": inverse_rms,
+                "base_final_gap_rms_px": float(np.mean([
+                    field_rms_px(o["correction_velocity"]) for o in outputs
+                ])),
+                "router_entropy": float(_mean_audit(outputs, "router_entropy")),
+                "router_max_probability": float(_mean_audit(outputs, "router_max_probability")),
+                "router_spatial_std": float(_mean_audit(outputs, "router_spatial_std")),
+                "router_tv": float(_mean_audit(outputs, "router_tv")),
+                "correction_control_rms": float(_mean_audit(outputs, "correction_control_rms")),
+                "correction_velocity_rms_norm": float(_mean_audit(outputs, "correction_velocity_rms")),
+                "correction_to_base_rms_ratio": float(_mean_audit(outputs, "correction_to_base_rms_ratio")),
+                "velocity_near_limit_fraction": float(_mean_audit(outputs, "velocity_near_limit_fraction")),
+                "cc_message_norm": float(torch.stack([
+                    a["message_norm"] for a in encoder_audits
+                ]).mean()),
+                "cc_global_skip_norm": float(torch.stack([
+                    a["global_skip_norm"] for a in encoder_audits
+                ]).mean()),
+                "cc_latent_skip_norm": float(torch.stack([
+                    a["latent_skip_norm"] for a in encoder_audits
+                ]).mean()),
+                "old_lwca_called": float(torch.stack([
+                    a["old_lwca_called"] for a in encoder_audits
+                ]).mean()),
+                "gradient_norm": float(gradient),
+                "edges": str(pairs),
+            }
+            for k in range(opt.expert_count):
+                record[f"expert_usage_{k}"] = float(usage[k])
+            append_csv(save / "train_log.csv", record)
+            print(record)
+
+        validation = None
+        if step % opt.validation_interval == 0 or step == opt.max_steps:
+            validation, rows = validate(opt, model, stack, transform, val_loader, step)
+            score = float(validation["heart_dice"])
+            improved = score > best + opt.early_stop_min_delta
+            if improved:
+                best, stale = score, 0
+            else:
+                stale += 1
+            synchronized_strong = load_strong_validation_at_step(opt, step)
+            validation.update({
+                "selection_score": score,
+                "best_selection_score": best,
+                "stale_validations": stale,
+                "selection_improved": improved,
+                "gain_final_vs_base_heart_dice": (
+                    float(validation["heart_dice"]) - float(validation["base_heart_dice"])
+                ),
+                "strong_synchronized_reference": synchronized_strong,
+                "gain_final_vs_strong_synchronized": (
+                    None if synchronized_strong is None else
+                    float(validation["heart_dice"]) - synchronized_strong["heart_dice"]
+                ),
+                "large_motion_gain_final_vs_strong_synchronized": (
+                    None if synchronized_strong is None else
+                    float(validation["large_motion_heart_dice"])
+                    - synchronized_strong["large_motion_heart_dice"]
+                ),
+            })
+            append_csv(save / "validation_log.csv", validation)
+            (save / f"validation_step_{step:06d}.json").write_text(json.dumps({
+                "summary": validation,
+                "by_phase": summarize_by_phase(rows),
+                "per_pair": rows,
+            }, indent=2), encoding="utf-8")
+            print("[Validation]", validation)
+            if improved:
+                torch.save(
+                    checkpoint_payload(
+                        opt, model, optimizer, step, validation, best, stale, references
+                    ),
+                    save / "best_val_heart.pth",
+                )
+
+        if step % opt.checkpoint_interval == 0 or step == opt.max_steps:
+            torch.save(
+                checkpoint_payload(
+                    opt, model, optimizer, step, validation, best, stale, references
+                ),
+                save / f"step_{step:06d}.pth",
+            )
+        if (
+            validation is not None and opt.early_stop_patience > 0
+            and stale >= opt.early_stop_patience
+        ):
+            stop_reason = f"no_heart_dice_improvement_{stale}_validations"
+            break
+
+    (save / "training_complete.json").write_text(json.dumps({
+        "version": EXPERIMENT_VERSION,
+        "method": opt.method,
+        "stopped_step": step,
+        "stop_reason": stop_reason,
+        "best_heart_dice": best,
+        "primary_checkpoint": "best_val_heart.pth",
+    }, indent=2), encoding="utf-8")
+    print("[Done]", save)
+
+
+if __name__ == "__main__":
+    main()

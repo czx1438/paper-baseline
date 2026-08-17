@@ -1,0 +1,58 @@
+{
+  "package_version": "XCATCandidateAwareResidualRouterV2.1",
+  "purpose": "From-scratch XCAT training experiment that preserves the complete Spatial-Adaptive Preserve/Correct V1 pipeline and adds only a zero-initialized context-by-expert-proposal residual router.",
+  "scientific_change": {
+    "unchanged": [
+      "V2 correspondence/LDM/descriptor pipeline",
+      "V1 base branch and Strong-dose descriptor anchor",
+      "V1 correction stem",
+      "V1 four full-resolution 3x3 experts",
+      "V1 state-only router",
+      "V1 correction-flow head",
+      "V1 bounded residual SVF and Scaling-and-Squaring",
+      "V1 mask-free training objective"
+    ],
+    "added": [
+      "32-to-8 candidate state projection",
+      "64-to-8 expert-centered proposal projection",
+      "8x8 context-by-proposal outer interaction",
+      "shared 72-to-1 zero-initialized candidate residual scorer",
+      "expert-centered residual logits added to historical state-router logits"
+    ],
+    "candidate_rank": 8,
+    "interaction_feature_channels": 72,
+    "expert_count": 4,
+    "router_cell_size_px": 32,
+    "new_trainable_candidate_parameters": 857
+  },
+  "diagnostic_prerequisite": {
+    "version": "XCATExpertProposalNestedInteractionAuditV2.0",
+    "role": "Held-logical-slice diagnostic supporting incremental context-by-correct-proposal observability before end-to-end training.",
+    "patient4_read_required": false
+  },
+  "historical_fairness_contract": {
+    "v1_reference_checkpoint_sha256": "23a788793a7d035da680a68f43a77ac2024ec55289f0d0c93dd7d7e9c46db9e6",
+    "v1_model_source_sha256": "64de29b9ccab86341b636a6e62b5044beca92d3ce781312460cf14debfb0486e",
+    "v1_train_source_sha256": "faa9bd6443be2e38ecf0a1e7e5e5df6d1f24822058e12e5b2e95bbd796e62f35",
+    "anchor_train_source_sha256": "028c4f8e70673a06a926c17963a7c84a4100be5e057cd342928c705c4e910b88"
+  },
+  "safety_and_scope": {
+    "train_patients": [0, 1, 3, 5],
+    "validation_patients": [2],
+    "locked_test_patients": [4],
+    "anatomy_masks_used_in_training": false,
+    "anatomy_masks_validation_judge_only": true,
+    "new_router_or_gate_supervision": false,
+    "new_loss_term": false,
+    "step0_candidate_router_residual": 0.0
+  },
+  "files": [
+    "TransModels/XCATCandidateAwareResidualRouterV2_1.py",
+    "train_xcat_candidate_aware_residual_router_v2_1.py",
+    "smoke_test_xcat_candidate_aware_residual_router_v2_1.py",
+    "run_xcat_candidate_aware_residual_router_v2_1.sh",
+    "README_XCAT_CANDIDATE_AWARE_RESIDUAL_ROUTER_V2_1_CN.md",
+    "PACKAGE_MANIFEST_XCAT_CANDIDATE_AWARE_RESIDUAL_ROUTER_V2_1.json",
+    "CODE_SHA256_XCAT_CANDIDATE_AWARE_RESIDUAL_ROUTER_V2_1.txt"
+  ]
+}

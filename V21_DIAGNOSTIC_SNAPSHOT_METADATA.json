@@ -1,0 +1,16 @@
+{
+  "version": "XCATV21DiagnosticSourceSnapshotV1.2",
+  "created_at_utc": "2026-08-17T13:36:36.981556+00:00",
+  "source_of_truth": "current_server_worktree",
+  "branch": "diag/v21-frozen-correction-v1",
+  "branch_base_commit": "db4f0eb797c5d86e83447a3e0c45a4fd85bfd653",
+  "snapshot_file_count": 53,
+  "python_dependency_closure_count": 41,
+  "changed_or_new_vs_main": 42,
+  "logs_copied": false,
+  "checkpoint_copied": false,
+  "xcat_data_copied": false,
+  "mask_data_copied": false,
+  "patient4_data_copied": false,
+  "zip_policy": "reference_only_not_committed"
+}
